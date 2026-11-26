@@ -2,14 +2,28 @@
 
 数据链路位置：主数据采集层，负责消费源系统登记与同步游标状态，
 把抽取产物派发给标准化清洗模块。
+
+持久化：所有状态流转立刻写回 SQLite；完成确认时与恢复回执、游标核定表
+共用同一业务编号，保证重启后能按历史断点续采。
 """
 from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any
 
+from app.db import (
+    MODE_LABELS,
+    ORIGIN_COMPLETED,
+    STATUS_CONFIRMED,
+    make_business_no,
+)
 from app.services.base import BaseModuleService
+from app.services.recovery import _to_int
 from app.store import store
+
+
+def _cursor_int(value: Any) -> int:
+    return _to_int(value, 0)
 
 
 class RecordExtractService(BaseModuleService):
@@ -21,6 +35,29 @@ class RecordExtractService(BaseModuleService):
     STATUS_ORDER = ["待执行", "执行中", "已完成", "抽取失败"]
     ACTION_RULES = {"启动作业": "执行中", "重试抽取": "抽取失败"}
     NEGATIVE_ACTIONS = []
+
+    # ---- 列表增强：把持久回执的接管状态带回抽取作业页 ----
+
+    def list_entries(self, **kwargs: Any) -> tuple[list[dict[str, Any]], int]:
+        items, total = super().list_entries(**kwargs)
+        receipts = store.db.list_receipts()
+        by_pair: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for receipt in receipts:
+            by_pair.setdefault(
+                (receipt["source_system"], receipt["entity_code"]), []
+            ).append(receipt)
+        for row in items:
+            related = by_pair.get((row.get("源系统", ""), row.get("实体编码", "")), [])
+            waiting = [r for r in related if r["status"] != STATUS_CONFIRMED]
+            confirmed = [r for r in related if r["status"] == STATUS_CONFIRMED]
+            latest = max(related, key=lambda r: r["window_to"], default=None)
+            row["接管状态"] = "等待接管" if waiting else (
+                "已确认推进" if confirmed else "未接管")
+            row["关联业务编号"] = latest["business_no"] if latest else ""
+            row["关联回执批次"] = latest["batch_no"] if latest else ""
+            row["已确认批次数"] = len(confirmed)
+            row["等待接管批次数"] = len(waiting)
+        return items, total
 
     # ---- 业务扩展：记录抽取与清洗入链 ----
 
@@ -36,22 +73,57 @@ class RecordExtractService(BaseModuleService):
         entry["游标位置"] = cursor_value
         entry["status"] = "执行中"
         entry["pending"] = True
+        store.persist_row(self.MODULE, entry)
         return {"ok": True, "cursor": cursor_value}
 
     def complete_and_advance(self, entry_id: int, record_count: int) -> dict[str, Any]:
-        """完成抽取并推进游标，向 std_cleanse 派发清洗任务。"""
+        """完成抽取并推进游标，同时把同一次完成写入持久回执与核定表。"""
         entry = store.find(self.MODULE, entry_id)
         if entry is None or entry.get("status") != "执行中":
             return {"ok": False, "message": "作业不在执行中状态"}
         entry["status"] = "已完成"
         entry["pending"] = False
-        new_cursor = str(int(entry.get("游标位置", "0") or 0) + record_count)
-        entry["游标位置"] = new_cursor
+        cursor_before = _cursor_int(entry.get("游标位置", "0"))
+        new_cursor = cursor_before + max(0, int(record_count))
+        entry["游标位置"] = str(new_cursor)
+        store.persist_row(self.MODULE, entry)
+
+        # 同一次完成：恢复回执（幂等登记）+ 游标核定表 + 同步游标行。
+        business_no = make_business_no(
+            str(entry.get("源系统", "")), str(entry.get("实体编码", "")), cursor_before)
+        now = datetime.now(timezone.utc).isoformat()
+        entry_mode = store.db.get_meta("entry_mode", "legacy")
+        store.db.insert_receipt_ignore({
+            "business_no": business_no,
+            "entry_mode": entry_mode,
+            "accepted_by": MODE_LABELS.get(entry_mode, entry_mode),
+            "confirmed_by": MODE_LABELS.get(entry_mode, entry_mode),
+            "source_system": entry.get("源系统", ""),
+            "entity_code": entry.get("实体编码", ""),
+            "job_no": entry.get("作业名称", ""),
+            "batch_no": f"BATCH-{entry.get('源系统', '')}-{entry.get('实体编码', '')}"
+                        f"-{cursor_before}-{new_cursor}",
+            "window_from": cursor_before,
+            "window_to": new_cursor,
+            "record_count": max(0, int(record_count)),
+            "cursor_before": cursor_before,
+            "cursor_after": new_cursor,
+            "status": STATUS_CONFIRMED,
+            "origin": ORIGIN_COMPLETED,
+            "confirmed_at": now,
+            "created_at": now,
+            "updated_at": now,
+        })
+        store.db.upsert_checkpoint(
+            str(entry.get("源系统", "")), str(entry.get("实体编码", "")),
+            new_cursor, business_no, ORIGIN_COMPLETED)
         for cur in store.rows("sync_cursor"):
             if cur.get("源系统") == entry.get("源系统"):
-                cur["游标值"] = new_cursor
-                cur["推进时间"] = datetime.now(timezone.utc).isoformat()
-        return {"ok": True, "records": record_count, "cursor": new_cursor}
+                cur["游标值"] = str(new_cursor)
+                cur["推进时间"] = now
+                store.persist_row("sync_cursor", cur)
+        return {"ok": True, "records": record_count, "cursor": str(new_cursor),
+                "business_no": business_no}
 
     def fail_with_retry(self, entry_id: int, reason: str) -> dict[str, Any]:
         """标记抽取失败并写回游标回退标记。"""
@@ -60,10 +132,12 @@ class RecordExtractService(BaseModuleService):
             return {"ok": False, "message": "抽取作业不存在"}
         entry["status"] = "抽取失败"
         entry["abnormal"] = True
+        store.persist_row(self.MODULE, entry)
         for cur in store.rows("sync_cursor"):
             if cur.get("源系统") == entry.get("源系统"):
                 cur["回退标记"] = "是"
                 cur["status"] = "已回退"
+                store.persist_row("sync_cursor", cur)
         return {"ok": False, "message": f"抽取失败: {reason}", "retry_hint": "可执行重试抽取"}
 
     def dispatch_cleanse(self, entry_id: int) -> int:
@@ -94,8 +168,8 @@ class RecordExtractService(BaseModuleService):
         jobs = store.rows(self.MODULE)
         created: list[int] = []
         for rng in ranges:
-            job_id = max((int(r.get("id", 0)) for r in jobs), default=0) + 1
-            jobs.append({
+            job_id = store.next_id(self.MODULE)
+            job = {
                 "id": job_id,
                 "作业名称": f"batch-{entity_code}-{job_id}",
                 "源系统": sys_code,
@@ -105,6 +179,8 @@ class RecordExtractService(BaseModuleService):
                 "status": "待执行",
                 "pending": True,
                 "abnormal": False,
-            })
+            }
+            jobs.append(job)
+            store.persist_row(self.MODULE, job)
             created.append(job_id)
         return created

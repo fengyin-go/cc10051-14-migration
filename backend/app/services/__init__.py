@@ -22,6 +22,7 @@ from app.services.dist_receipt import DistReceiptService
 from app.services.model_change import ModelChangeService
 from app.services.stats_overview import StatsOverviewService
 from app.services.ref_data_mgr import RefDataMgrService
+from app.services.recovery import RecoveryService
 
 SERVICES: dict[str, BaseModuleService] = {
     "source_system": SourceSystemService(),
@@ -44,6 +45,7 @@ SERVICES: dict[str, BaseModuleService] = {
     "model_change": ModelChangeService(),
     "stats_overview": StatsOverviewService(),
     "ref_data_mgr": RefDataMgrService(),
+    "recovery_receipt": RecoveryService(),
 }
 
 

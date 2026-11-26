@@ -6,7 +6,7 @@
         <p class="page-desc">{{ meta.desc }}</p>
       </div>
       <div class="page-actions">
-        <button class="btn primary" data-testid="open-create" type="button" @click="openCreate">
+        <button v-if="!meta.readonly" class="btn primary" data-testid="open-create" type="button" @click="openCreate">
           登记{{ meta.entity }}
         </button>
         <button class="btn" data-testid="export" type="button" @click="exportRows">
@@ -40,16 +40,16 @@
     <table class="data-table">
       <thead>
         <tr>
-          <th v-for="column in meta.fields" :key="column">{{ column }}</th>
+          <th v-for="column in displayColumns" :key="column">{{ column }}</th>
           <th>当前状态</th>
-          <th>可执行动作</th>
+          <th v-if="!meta.readonly">可执行动作</th>
         </tr>
       </thead>
       <tbody>
         <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
-          <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
+          <td v-for="column in displayColumns" :key="column">{{ row[column] ?? '—' }}</td>
           <td>{{ row.status }}</td>
-          <td class="row-actions">
+          <td v-if="!meta.readonly" class="row-actions">
             <button
               v-for="action in meta.actions"
               :key="action"
@@ -63,8 +63,8 @@
           </td>
         </tr>
         <tr v-if="!rows.length">
-          <td :colspan="meta.fields.length + 2" class="empty-state">
-            暂无{{ meta.name }}数据，可先登记{{ meta.entity }}
+          <td :colspan="displayColumns.length + 1 + (meta.readonly ? 0 : 1)" class="empty-state">
+            暂无{{ meta.name }}数据<template v-if="!meta.readonly">，可先登记{{ meta.entity }}</template>
           </td>
         </tr>
       </tbody>
@@ -101,6 +101,8 @@ import {
   downloadEntries,
   listEntries,
   moduleMeta,
+  recoveryClaim,
+  recoveryResubmit,
   runAction as applyAction,
 } from '@/api/backend-service'
 import type { EntryRow } from '@/data/types'
@@ -115,12 +117,13 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+const displayColumns = computed(() => [...meta.fields, ...(meta.extraFields ?? [])])
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
   {
     label: meta.metrics[2],
-    value: rows.value.filter((row) => row.status === meta.statuses[meta.statuses.length - 1]).length,
+    value: rows.value.filter((row) => String(row.status) === meta.statuses[meta.statuses.length - 1]).length,
   },
 ])
 const statusSummary = computed(() =>
@@ -165,9 +168,37 @@ async function submitCreate() {
   }
 }
 
+async function runRecoveryAction(action: string, row: EntryRow) {
+  const sourceSystem = String(row['源系统'] ?? '')
+  const entityCode = String(row['实体编码'] ?? '')
+  const jobNo = String(row['作业名称'] ?? '')
+  if (action === '领用窗口') {
+    const result = await recoveryClaim({
+      source_system: sourceSystem,
+      entity_code: entityCode,
+      job_no: jobNo,
+    })
+    if (!result.ok) throw new Error(result.message)
+    errorMessage.value = `已领用 ${result.receipt?.['业务编号']}，窗口 ${result.receipt?.['抽取窗口']}，等待接管确认`
+  } else if (action === '补交回执') {
+    const businessNo = String(row['关联业务编号'] ?? '')
+    if (!businessNo) throw new Error('该作业没有待补交的恢复回执，请先领用窗口')
+    const result = await recoveryResubmit(businessNo, jobNo)
+    if (!result.ok) throw new Error(result.message)
+    errorMessage.value = result.deduplicated
+      ? `重复补交已忽略，返回原回执 ${businessNo}`
+      : `完成确认已登记：${businessNo}`
+  }
+  await reload()
+}
+
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
   try {
+    if (meta.key === 'record_extract' && (action === '领用窗口' || action === '补交回执')) {
+      await runRecoveryAction(action, row)
+      return
+    }
     const result = await applyAction(meta.key, Number(row.id), action)
     if (!result.ok) throw new Error(result.message)
     await reload()

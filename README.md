@@ -11,16 +11,55 @@
 .
 ├── frontend/                 Vue 3 + Vite + TypeScript 前端
 │   ├── src/views/WorkbenchView.vue|tsx  全部模块共享工作台
-│   ├── src/data/modules.ts              18个业务模块配置
+│   ├── src/data/modules.ts              业务模块配置（含只读恢复回执）
 │   ├── src/api/              统一请求封装
 │   └── vite.config.ts        dev server 配置（open: false）
 ├── backend/                  FastAPI（Python） 后端
 │   ├── app/routers/resource.py  通用查询/导出/登记/动作接口
+│   ├── app/routers/recovery.py  断点续采：领用/补交/迁移/入口切换
 │   ├── app/services/<key>.py    每个模块独立领域逻辑
+│   ├── app/services/recovery.py 恢复回执与游标核定（幂等、断链保护）
 │   ├── app/services/base.py     共享服务骨架
-│   └── app/store.py          内存数据仓库与示例数据
+│   ├── app/db.py             SQLite 持久化（回执、核定游标、入口模式）
+│   ├── app/store.py          SQLite + 内存工作副本，重启不丢断点
+│   ├── app/seed.py           仅首次部署写入的示例数据
+│   └── tests/e2e_recovery.py 真实重启进程的端到端验证脚本
 ├── .gitignore
 └── docker-compose.yml
+```
+
+## 断点续采与持久化
+
+抽取进度原先只在进程内存里，本地服务重启后操作台会从头领取。现在断点数据
+落在 SQLite（默认 `backend/data/governor.db`，可用环境变量 `GOVERNOR_DB_PATH`
+改路径），包含四张持久表：
+
+- `module_rows`：各业务模块完整行，写请求结束后统一刷盘，重启按历史断点续采；
+- `recovery_receipts`：抽取窗口恢复回执，业务编号（来源+实体+窗口起点）唯一；
+- `cursor_checkpoints`：按**已确认**回执核定的下次领用游标，可回查同一业务编号；
+- `recovery_meta`：受理入口模式（原作业入口 `legacy` / 持久化入口 `persisted`）。
+
+关键约定：
+
+- **迁移不覆盖存量**：`POST /api/recovery/migrate` 只补缺，无法解析为游标的
+  示例文本直接跳过，绝不用部署示例数据冲掉实际确认的断点；
+- **完成确认最多登记一次**：重复补交/重投按业务编号返回首条回执
+  （`deduplicated=true`），原始批次编号不变；
+- **游标不独自推进**：确认窗口起点必须与已核定游标连续，断链直接拒绝，
+  避免推进到没有可回读批次的位置；
+- **切换与回滚保留原作业号**：回执同时记录"受理入口"（首次领用）与
+  "确认入口"（本次确认），切换期间迟到回执可核对由哪个入口受理。
+
+恢复接口前缀 `/api/recovery`：`/migrate`、`/claim`、`/receipts/confirm`、
+`/receipts/resubmit`、`/receipts`、`/receipts/{business_no}`、`/jobs/{job_no}`、
+`/checkpoints`、`/entry-mode`、`/state`。恢复回执同时作为只读模块挂在
+`/api/recovery_receipt`，前端"恢复回执"页可直接回查。
+
+端到端验证（会在临时目录建库、起三次真实服务、杀进程重启两次）：
+
+```bash
+cd backend
+.venv/bin/python tests/e2e_recovery.py
 ```
 
 ## 启动
